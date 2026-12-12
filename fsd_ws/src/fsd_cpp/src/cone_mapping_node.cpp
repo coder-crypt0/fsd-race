@@ -338,8 +338,30 @@ PoseFix solve_pose_correction(double px, double py, double pyaw,
 class LapCounter
 {
 public:
-  LapCounter(double min_lap_m = 20.0, double corridor_m = 6.0)
-  : min_lap_m_(min_lap_m), corridor_m_(corridor_m) {}
+  LapCounter(double min_lap_m = 20.0, double corridor_m = 6.0, bool require_orange = false)
+  : min_lap_m_(min_lap_m), corridor_m_(corridor_m), require_orange_(require_orange) {}
+
+  bool observe_gate(double gx, double gy, double nx, double ny, double width,
+                    double car_x, double car_y, double dist)
+  {
+    if (!have_origin_) { return false; }
+    if (have_gate_ && (std::hypot(gx-reference_x_,gy-reference_y_)>12.0 ||
+                       nx*reference_nx_+ny*reference_ny_<0.7)) { return false; }
+    const bool new_approach=!have_gate_ || dist-gate_seen_dist_>20.0;
+    if (new_approach) {
+      ox_=gx; oy_=gy; fx_=nx; fy_=ny;
+      prev_s_=(car_x-ox_)*fx_+(car_y-oy_)*fy_;
+    } else if (std::hypot(gx-ox_,gy-oy_)>1.0) {
+      return false; // Do not switch between the two marker rows of one gate.
+    }
+    if (!have_gate_) {
+      reference_x_=gx; reference_y_=gy; reference_nx_=nx; reference_ny_=ny;
+    }
+    have_gate_=true;
+    gate_seen_dist_=dist;
+    gate_half_width_=std::min(corridor_m_,width*.5+.5);
+    return true;
+  }
 
   bool update(double x, double y, double yaw, double dist)
   {
@@ -356,8 +378,10 @@ public:
     const double s = (x - ox_) * fx_ + (y - oy_) * fy_;
     const double lat = -(x - ox_) * fy_ + (y - oy_) * fx_;
     bool crossed = false;
-    if (dist - lap_start_dist_ >= min_lap_m_ && prev_s_ < 0.0 && s >= 0.0 &&
-        std::abs(lat) <= corridor_m_)
+    const bool gate_ok=!require_orange_ ||
+      (have_gate_ && dist-gate_seen_dist_<=15.0 && std::cos(yaw)*fx_+std::sin(yaw)*fy_>0.7);
+    if (gate_ok && dist - lap_start_dist_ >= min_lap_m_ && prev_s_ < 0.0 && s >= 0.0 &&
+        std::abs(lat) <= (have_gate_ ? gate_half_width_ : corridor_m_))
     {
       ++laps_;
       track_length_ = dist - lap_start_dist_;
@@ -371,6 +395,7 @@ public:
   uint32_t laps() const { return laps_; }
   double track_length() const { return track_length_; }
   double lap_start_dist() const { return lap_start_dist_; }
+  bool has_orange_gate() const { return have_gate_; }
 
 private:
   double min_lap_m_, corridor_m_;
@@ -378,6 +403,9 @@ private:
   double lap_start_dist_{0.0}, track_length_{0.0}, prev_s_{0.0};
   uint32_t laps_{0};
   bool have_origin_{false};
+  bool require_orange_{false}, have_gate_{false};
+  double reference_x_{0}, reference_y_{0}, reference_nx_{1}, reference_ny_{0};
+  double gate_seen_dist_{-1e9}, gate_half_width_{2.5};
 };
 
 }  // namespace
@@ -425,6 +453,8 @@ public:
     declare_parameter<double>("localize_max_rms_m", 0.35);
     declare_parameter<bool>("localize_while_mapping", false);
     declare_parameter<bool>("localize_fix_heading", true);
+    declare_parameter<double>("race_max_correction_m", 0.35);
+    declare_parameter<bool>("require_orange_lap_gate", false);
 
     search_r_ = get_parameter("search_radius_m").as_double();
     gate_ = get_parameter("gate_threshold_m").as_double();
@@ -444,7 +474,8 @@ public:
     laps_to_known_ =
       static_cast<uint32_t>(get_parameter("laps_to_known").as_int());
     laps_ = LapCounter(get_parameter("min_lap_distance_m").as_double(),
-                       get_parameter("start_corridor_m").as_double());
+                        get_parameter("start_corridor_m").as_double(),
+                        get_parameter("require_orange_lap_gate").as_bool());
     freeze_after_lap_ = get_parameter("freeze_after_lap").as_bool();
     triangulation_enable_ = get_parameter("triangulation_enable").as_bool();
     camera_x_ = get_parameter("camera_offset_x").as_double();
@@ -452,6 +483,7 @@ public:
     max_loc_rms_ = get_parameter("localize_max_rms_m").as_double();
     localize_while_mapping_ = get_parameter("localize_while_mapping").as_bool();
     fix_heading_ = get_parameter("localize_fix_heading").as_bool();
+    race_max_correction_ = get_parameter("race_max_correction_m").as_double();
 
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
       "/odometry/filtered", fsd::qos_reliable(10),
@@ -501,7 +533,7 @@ private:
       RCLCPP_INFO(get_logger(), "lap %u complete: %.1f m%s", laps_.laps(),
                   laps_.track_length(),
                   laps_.laps() >= laps_to_known_
-                    ? " — track KNOWN, race speed unlocked" : "");
+                    ? " — track KNOWN, awaiting race-route and localization checks" : "");
     }
   }
 
@@ -522,6 +554,24 @@ private:
         observations.push_back({d.x,d.y,d.depth_sigma,d.color});
       }
     }
+    if (const auto gate=fsd_mapping::orange_start_gate(observations)) {
+      const double co=std::cos(pyaw), si=std::sin(pyaw);
+      const double gx=px+co*gate->x-si*gate->y;
+      const double gy=py+si*gate->x+co*gate->y;
+      if (orange_frames_>0 && std::hypot(gx-orange_x_,gy-orange_y_)<1.0) {
+        orange_frames_=std::min(orange_frames_+1,3);
+      } else { orange_frames_=1; }
+      orange_x_=gx; orange_y_=gy;
+      if (orange_frames_>=3) {
+        const bool already_known=laps_.has_orange_gate();
+        if (laps_.observe_gate(gx,gy,co*gate->nx-si*gate->ny,
+                              si*gate->nx+co*gate->ny,gate->width,px,py,dist_) &&
+            !already_known) {
+          RCLCPP_INFO(get_logger(),"orange start/finish gate acquired at (%.2f, %.2f), width %.2f m",
+                      gx,gy,gate->width);
+        }
+      }
+    } else { orange_frames_=0; }
     std::vector<fsd_mapping::Target> targets;
     for (const auto & lm : slots_) {
       if (lm.state==LmState::CONFIRMED && lm.obs_count>=loc_min_obs_ && lm.best_color()<=1) {
@@ -551,10 +601,14 @@ private:
         out.rms_m = static_cast<float>(fix.rms);
         loc_inliers_ = fix.matches.size();
         loc_rms_ = fix.rms;
-        localization_valid_=true;
-        last_localization_t_=now().seconds();
+        // The estimator slews toward this correction. A low residual AFTER a
+        // large hypothetical correction does not yet locate the current pose.
+        localization_valid_=std::hypot(fix.dx,fix.dy)<=race_max_correction_;
+        last_localization_t_=fsd::stamp_to_sec(msg->header.stamp);
         matched_cones_=fix.matches.size();
-        correspondence_ratio_=static_cast<double>(matched_cones_)/std::max<size_t>(1,observations.size());
+        const auto eligible=std::count_if(observations.begin(),observations.end(),
+                                          fsd_mapping::registration_eligible);
+        correspondence_ratio_=static_cast<double>(matched_cones_)/std::max<size_t>(1,eligible);
         // Use the corrected pose for THIS frame's association too — the
         // correction is measured now, and waiting a cycle only feeds the map a
         // pose we already know is off.
@@ -763,6 +817,9 @@ private:
   LapCounter laps_;
   bool frozen_{false}, freeze_after_lap_{true}, triangulation_enable_{true}, localization_valid_{false};
   bool localize_while_mapping_{false}, fix_heading_{true};
+  double race_max_correction_{0.35};
+  double orange_x_{0}, orange_y_{0};
+  int orange_frames_{0};
   double camera_x_{1.0},camera_y_{0.0},max_loc_rms_{0.35},last_localization_t_{-1.0};
   uint32_t triangulated_cones_{0};
   uint16_t matched_cones_{0};

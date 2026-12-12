@@ -4,6 +4,7 @@
 // deletion, cell-crossing re-insert, periodic compaction.
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -90,6 +91,19 @@ void associate(double ox, double oy, double meas_var, uint8_t color,
 
 int main()
 {
+  LapCounter orange_laps(20.0,6.0,true);
+  orange_laps.update(0,0,0,0);
+  orange_laps.update(-1,0,0,30);
+  assert(!orange_laps.update(1,0,0,32)); // Odometer crossing alone cannot close the lap.
+  assert(orange_laps.observe_gate(3,0,1,0,3.5,0,0,33));
+  assert(!orange_laps.observe_gate(30,0,1,0,3.5,0,0,34));
+  assert(!orange_laps.observe_gate(3,0,-1,0,3.5,0,0,34));
+  assert(!orange_laps.update(4,8,0,38)); // Wrong lateral corridor.
+  orange_laps.update(-2,0,0,70);
+  assert(!orange_laps.update(4,0,0,76)); // Markers from the previous approach are stale.
+  assert(orange_laps.observe_gate(3.2,0,1,0,3.5,-2,0,100)); // Reacquire despite small drift.
+  assert(orange_laps.update(4,0,0,106));
+  assert(orange_laps.laps()==1);
   std::mt19937 rng(11);
   std::normal_distribution<double> noise(0.0, 0.08);
 

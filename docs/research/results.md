@@ -1,10 +1,32 @@
 # Current test results and limitations
 
-Publication review: **16 October 2026**. FSDS trials below were recorded on
-15 October. This is an experimental implementation checkpoint, not a validated
+Publication review: **12 December 2026**. This is an experimental implementation checkpoint, not a validated
 race release.
 
-## Latest recorded FSDS trial
+## December map handoff checkpoint
+
+Trial `20261212_091638` ran for 330 s and recorded two consecutive referee laps,
+**144.8862 s and 143.5788 s**, with **zero down-or-out events** and no EBS at
+the end. The map froze at 218 landmarks (199 cumulative triangulation
+refinements). Both laps used the 2.5 m/s exploration cap: this is explicitly
+**not** faster-lap evidence. Its learned map is retained as a small regression
+fixture without reference geometry.
+
+The first handoff candidate rejected that map because a 7.08 m longitudinal
+seam exceeded a limit intended for 6 m cross-track gate width. Independent
+seam and width limits now accept its aligned topology, with 1.43 m sampled
+centreline cone clearance. A second fresh-spawn trial (`20261212_092238`, 250 s)
+also rejected its own 230-landmark map. It recorded a 164.4786 s referee lap
+and **10 down-or-out events**, with no EBS at the end. It failed both racing
+and clean-lap validation. Robust racing on varying live maps is unresolved.
+
+The current implementation adds shared-triangle topology, cached builds and
+cached failures, fresh correspondence and pose-convergence gating, orange
+start/finish gate confirmation, and a 10 m/s candidate ceiling. Synthetic and
+recorded-map route tests do not establish clean high-speed FSDS laps. Orange
+gate confirmation was added after these live trials; it needs a fresh live run.
+
+## October FSDS trial
 
 Local run ID: `20261015_153155`, bounded duration 330 s, fresh TrainingMap spawn.
 One RGB camera, IMU and wheel encoders; no LiDAR, stereo or reference geometry
@@ -30,8 +52,8 @@ fixtures validate the new map-reuse behavior at racing speed.
 
 Offline triangle-adjacency inspection of this frozen map found 246 blue/yellow
 boundary entries and 232 candidate midpoints forming one open component. The
-current runtime still uses beam-search midpoint ordering: adjacency-based
-ordering has **not** been implemented. The diagnostic plot is generated with
+October runtime still used beam-search midpoint ordering. The December runtime
+uses shared-triangle gate adjacency. The diagnostic plot is generated with
 `analyze_track_graph.py`; SciPy and Matplotlib are offline tool dependencies,
 not new autonomy runtime dependencies.
 

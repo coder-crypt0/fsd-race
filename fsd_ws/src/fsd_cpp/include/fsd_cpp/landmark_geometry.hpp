@@ -78,6 +78,38 @@ struct Match {
   double distance;
 };
 
+struct StartGate { double x, y, nx, ny, width; };
+
+// A start/finish gate is a pair across the lane, never one orange blob or two
+// markers along the same edge. FSDS images may classify large markers as small.
+inline std::optional<StartGate> orange_start_gate(const std::vector<Observation> & observations)
+{
+  std::optional<StartGate> best;
+  for (size_t i=0;i<observations.size();++i) {
+    const auto & a=observations[i];
+    if ((a.color!=2 && a.color!=3) || a.sigma<0 || a.sigma>1.5 ||
+        !std::isfinite(a.x+a.y+a.sigma)) { continue; }
+    for (size_t j=i+1;j<observations.size();++j) {
+      const auto & b=observations[j];
+      if ((b.color!=2 && b.color!=3) || b.sigma<0 || b.sigma>1.5 ||
+          !std::isfinite(b.x+b.y+b.sigma) || a.y*b.y>=0) { continue; }
+      const double width=std::hypot(a.x-b.x,a.y-b.y);
+      const double x=(a.x+b.x)*.5, y=(a.y+b.y)*.5;
+      if (width<2 || width>6 || std::abs(a.x-b.x)>1.5 ||
+          x<.5 || x>12 || std::abs(y)>2) { continue; }
+      double nx=(a.y-b.y)/width, ny=(b.x-a.x)/width;
+      if (nx<0) { nx=-nx; ny=-ny; }
+      if (!best || x<best->x) { best=StartGate{x,y,nx,ny,width}; }
+    }
+  }
+  return best;
+}
+
+inline bool registration_eligible(const Observation & o)
+{
+  return o.color<=1 && std::isfinite(o.x+o.y+o.sigma) && o.sigma>=0 && o.sigma<=1.2;
+}
+
 inline std::vector<Match> correspondences(const std::vector<Observation> & observations,
                                          const std::vector<Target> & targets,
                                          double px, double py, double yaw,
@@ -87,7 +119,7 @@ inline std::vector<Match> correspondences(const std::vector<Observation> & obser
   const double co = std::cos(yaw), si = std::sin(yaw);
   for (size_t i=0; i<observations.size(); ++i) {
     const auto & o = observations[i];
-    if (o.color > 1 || !std::isfinite(o.x+o.y+o.sigma) || o.sigma < 0 || o.sigma > 1.2) { continue; }
+    if (!registration_eligible(o)) { continue; }
     const double x = px+co*o.x-si*o.y, y = py+si*o.x+co*o.y;
     for (size_t j=0; j<targets.size(); ++j) {
       if (targets[j].color != o.color) { continue; }
@@ -143,7 +175,7 @@ inline Registration register_frame(const std::vector<Observation> & observations
     const double fitted_yaw=std::atan2(cross,dot);
     const double delta=std::atan2(std::sin(fitted_yaw-yaw),std::cos(fitted_yaw-yaw));
     // A real IMU anchors heading. Restrict noisy monocular fits to small yaw corrections.
-    if (std::abs(delta)>0.12) { return result; }
+    if (!lock_heading && std::abs(delta)>0.12) { return result; }
     wa=lock_heading ? yaw : yaw+std::clamp(delta,-0.03,0.03);
     wx=tx-std::cos(wa)*ox+std::sin(wa)*oy;
     wy=ty-std::sin(wa)*ox-std::cos(wa)*oy;

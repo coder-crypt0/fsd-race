@@ -1,6 +1,6 @@
 # Persistent monocular mapping and lap-time planning
 
-Implementation update: **15 October 2026**. Runtime evidence is reported separately
+Implementation update: **12 December 2026**. Runtime evidence is reported separately
 in [results](results.md); synthetic tests are not simulator lap validation.
 
 ## Mission lifecycle
@@ -9,11 +9,11 @@ in [results](results.md); synthetic tests are not simulator lap validation.
 stateDiagram-v2
     [*] --> Learn
     Learn: Online local corridor, 2.5 m/s ceiling
-    Learn --> Freeze: Estimated start crossing after minimum distance
+    Learn --> Freeze: Orange start/finish gate crossing after minimum distance
     Freeze: Deduplicate once; retain confirmed cone IDs and coordinates
     Freeze --> Localize
     Localize --> Race: Fresh unique correspondences AND valid closed route
-    Race: Reuse full map and periodic speed profile; ceiling 6 m/s
+    Race: Reuse cached map and periodic speed profile; ceiling 10 m/s
     Race --> Localize: Correspondences lost or fit rejected
     Localize: Local corridor fallback at exploration ceiling
     Learn --> Emergency: Sensor or node freshness failure
@@ -25,6 +25,17 @@ stateDiagram-v2
 Learning is within a running mission: the map stays in memory, not a trained
 neural network. It is not yet a versioned, reloadable surveyed map. An inferred
 start-line crossing is not a globally optimized SLAM loop closure.
+
+The FSDS profile requires orange markers: three consistent frames containing
+a left/right orange pair establish the start/finish plane. Pair width must be
+2–6 m, longitudinal stagger <=1.5 m, range 0.5–12 m and sigma <=1.5 m. Either
+orange size class is accepted because the monocular detector can confuse the
+two sizes. Single blobs and same-side pairs cannot create a finish gate.
+Subsequent approaches reacquire that gate within 12 m of its original location
+and with matching direction. Counting requires a forward plane crossing within
+the gate width, sufficient travelled distance, and marker observations within
+15 m of travel. Seeing orange once does not itself complete a lap. Generic
+non-FSDS fixtures may opt out with `require_orange_lap_gate: false`.
 
 ## Two different meanings of triangulation
 
@@ -101,7 +112,7 @@ heading to IMU orientation**; visual yaw feedback on a self-built map caused
 large drift in an earlier trial. The last recorded run disabled visual
 registration during learning and enabled it after freeze. The current
 experimental profile additionally enables translation-only registration during
-learning; that configuration has not yet been rerun in FSDS. No
+learning. No
 `/testing_only` input is used. See the [evidence boundary](results.md).
 
 The estimator replaces pending corrections rather than accumulating repeated
@@ -110,18 +121,44 @@ support preserves an IMU offset across callbacks, but it is not the FSDS default
 This local matcher cannot recover arbitrary multi-metre displacement: loss of
 correspondence must not authorize racing speed.
 
+With locked IMU heading, a noisy unconstrained visual yaw estimate no longer
+rejects an otherwise valid translation-only fit. Translation, spread and
+locked-heading residual checks still apply. The correspondence ratio counts
+only eligible blue/yellow observations (sigma <=1.2 m); discarded distant or
+unknown-color detections cannot dilute the match score.
+
+The estimator applies corrections gradually. Therefore a fit needing more than
+0.35 m translation can still correct the pose, but does not authorize racing
+until the remaining correction falls below `race_max_correction_m`. Freshness
+uses the image capture timestamp rather than the later publication time.
+
 ## Whole-lap route and speed selection
 
-The previous global builder accidentally received only the local 25 m window,
-and its chain search inherited a 40-point local limit. Both are corrected: the
-global builder receives the full frozen boundary map and may traverse the full
-midpoint set. It still rejects incomplete/shortcut loops (closing gap >6 m or
-coverage <75% of extracted midpoints).
+Earlier fixes supplied the full frozen map instead of the local 25 m window.
+However, spatial beam ordering could still join the wrong nearby track arm.
+The global builder now walks a graph of opposite-color Delaunay edges: each
+gate connects only to the other crossing gate of its own triangle. It accepts
+a non-branching component covering >=75% of gates, with >=12 gates, and orients
+it so blue is on the left (>=90% semantic agreement). A small open seam must
+be <=9 m with compatible incoming/outgoing tangents (cosine >=0.34); a partial
+lap cannot be closed merely because two points are nearby. The local unknown-
+track planner is unchanged.
+
+The longitudinal seam limit is independent of the 6 m cross-track edge-width
+limit. The captured December map has a 7.08 m aligned gap and 1.43 m sampled
+centreline clearance; the earlier conflation incorrectly rejected that map.
+
+Both accepted and rejected global builds are cached by cone IDs, colors and
+coordinates. A frozen map is prepared before correspondence becomes valid;
+loss/recovery of localization never reruns optimization. A changed map with
+the same cone count invalidates the cached route. This removes the old 10 Hz
+retry of expensive failed global solves. Per-message timestamps and observation
+counts do not invalidate unchanged geometry.
 
 ```mermaid
 flowchart TB
     MAP[Full frozen blue/yellow map] --> TRI[Delaunay opposite-color midpoints]
-    TRI --> ORDER[Whole-lap ordering and closure validation]
+    TRI --> ORDER[Walk shared-triangle gates and validate closure]
     ORDER --> CENTER[Periodic smoothed centerline]
     CENTER --> PROPOSAL[Bounded minimum-curvature offset proposal]
     PROPOSAL --> FAMILY[Evaluate 25%, 50%, 75%, 100% offset]
@@ -131,7 +168,8 @@ flowchart TB
     SPEED --> TIME[Predicted lap-time objective]
     BASE --> SELECT[Choose only a faster admissible candidate]
     TIME --> SELECT
-    SELECT --> WINDOW[Rolling forward path plus per-point target speed]
+    SELECT --> CACHE[Cache the complete periodic route]
+    CACHE --> WINDOW[Rolling forward path plus per-point target speed]
     WINDOW --> CTRL[Pure Pursuit and PI; local limits remain active]
 ```
 
@@ -142,9 +180,10 @@ v_(i+1)^2 <= v_i^2 + 2 a_accel ds_i
 T_model = sum_i 2 ds_i / (v_i + v_(i+1))
 ```
 
-Passes wrap across the start/finish seam. The model currently uses lateral
+Passes wrap across the start/finish seam. Configurable planner parameters
+`race_a_lat_max`, `race_a_accel_max`, `race_a_brake_max` currently use lateral
 6 m/s², acceleration 3 m/s², braking 6 m/s², matching controller configuration.
-If those values change, change both implementations together. `PathPoint`
+If those values change, update both planner and controller configuration. `PathPoint`
 includes `target_speed_mps`; zero keeps legacy local-profile behavior.
 
 This is **model-scored candidate selection**, not a proof of a globally
@@ -153,19 +192,31 @@ actuator delay and tracking uncertainty. Sampled cone distance is not a swept
 vehicle-body clearance guarantee. Predicted times must not be presented as
 measured FSDS lap times. The first unseen lap remains online/local planning.
 
-Racing requires status younger than 0.5 s, a frozen map, valid localization,
+Racing requires both receipt and header status timestamps younger than 0.5 s (future
+timestamps beyond 50 ms are rejected), a frozen map, valid localization,
 at least four correspondences, correspondence ratio >=0.4 and RMS <=0.35 m.
+The nearest route point must also be within 1 m and agree with heading within
+60 degrees, protecting against a wrong arm at a hairpin or an off-route pose.
 Otherwise local fallback stays at 2.5 m/s (or lower for obstacles/visibility).
+The FSDS ceiling is 10 m/s; curvature and braking still reduce it per point,
+and the controller ramps increases at 2 m/s². Missing speed-limit messages fall
+back to 2.5 m/s instead of the previous 5 m/s. EBS/watchdogs remain active.
 
 ## Regression coverage
 
 - Dependency-free geometry tests: exact/degenerate ray intersections, unique
-  color matches, rigid registration, locked heading, periodic speed feasibility.
-- Built mapper: a crossing freezes IDs/coordinates; subsequent unmatched cones
-  cannot change the map.
+  color matches, noisy locked-heading registration, periodic speed feasibility,
+  shared-gate topology on a circle and tight hairpins, shuffled insertion order,
+  and rejection of partial/single-color maps.
+- Built mapper: two lap crossings preserve frozen IDs/coordinates; unmatched
+  cones cannot change the map; large unapplied corrections block racing and
+  unusable distant observations do not dilute valid correspondence.
 - Built planner: a 144-cone synthetic circle supplies a full periodic route
-  even when local observations cover only 9 m; correspondence loss removes the
-  race-speed authorization.
+  even when local observations cover only 9 m, and uses a >9 m/s target where
+  the dynamics permit. Lost correspondence, stale/future status, off-route pose
+  and opposite heading remove race-speed authorization. A map is optimized
+  once while awaiting localization. Same-count changed geometry invalidates it;
+  a rejected map is attempted once and a valid replacement recovers racing.
 - Existing built-node tests: colored-side recovery, startup ramp, stale planner
   braking, wheel spin exclusion, encoder wrap, sky/pale-yellow cases.
 

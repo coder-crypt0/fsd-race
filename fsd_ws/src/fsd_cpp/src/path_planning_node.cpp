@@ -152,6 +152,127 @@ std::vector<Tri> delaunay(const std::vector<P2> & pts_in)
   return out;
 }
 
+struct CorridorLoop
+{
+  std::vector<P2> points;
+  std::vector<double> widths;
+};
+
+// Walk shared Delaunay gates, not Euclidean nearest neighbours. Nearby arms
+// of a hairpin must not become neighbours just because they are close in space.
+std::optional<CorridorLoop> corridor_loop(const std::vector<P2> & points,
+                                         const std::vector<uint8_t> & colors,
+                                         double min_width, double max_width,
+                                         double min_turn_cos = 0.34,
+                                         double max_seam = 9.0)
+{
+  if (points.size() < 12 || points.size() != colors.size()) { return std::nullopt; }
+  struct Gate { P2 midpoint, blue; double width; };
+  std::vector<Gate> gates;
+  std::vector<std::vector<int>> links;
+  std::map<std::pair<int, int>, int> ids;
+  for (const auto & tri : delaunay(points)) {
+    const int vertices[3] = {tri.a, tri.b, tri.c};
+    std::vector<int> crossing;
+    for (int k = 0; k < 3; ++k) {
+      const int a = vertices[k], b = vertices[(k + 1) % 3];
+      if (colors[a] > 1 || colors[b] > 1 || colors[a] == colors[b]) { continue; }
+      const double width = dist(points[a], points[b]);
+      if (width < min_width || width > max_width) { continue; }
+      const auto edge = std::minmax(a, b);
+      const std::pair<int, int> key{edge.first, edge.second};
+      auto found = ids.find(key);
+      if (found == ids.end()) {
+        const int id = static_cast<int>(gates.size());
+        found = ids.emplace(key, id).first;
+        gates.push_back({{(points[a].x + points[b].x) * 0.5,
+                          (points[a].y + points[b].y) * 0.5},
+                         points[colors[a] == 0 ? a : b], width});
+        links.emplace_back();
+      }
+      crossing.push_back(found->second);
+    }
+    if (crossing.size() == 2) {
+      const int a = crossing[0], b = crossing[1];
+      if (std::find(links[a].begin(), links[a].end(), b) == links[a].end()) {
+        links[a].push_back(b); links[b].push_back(a);
+      }
+    }
+  }
+  std::vector<bool> visited(gates.size(), false);
+  for (size_t seed = 0; seed < gates.size(); ++seed) {
+    if (visited[seed]) { continue; }
+    std::vector<int> component, pending{static_cast<int>(seed)}, ends;
+    bool branched = false;
+    while (!pending.empty()) {
+      const int i = pending.back(); pending.pop_back();
+      if (visited[i]) { continue; }
+      visited[i] = true; component.push_back(i);
+      if (links[i].size() == 1) { ends.push_back(i); }
+      if (links[i].empty() || links[i].size() > 2) { branched = true; }
+      for (int j : links[i]) { if (!visited[j]) { pending.push_back(j); } }
+    }
+    if (branched || component.size() < 12 || component.size() < 0.75 * gates.size() ||
+        (!ends.empty() && ends.size() != 2)) { continue; }
+    const int start = ends.empty() ? component.front() : ends.front();
+    std::vector<int> ordered;
+    int previous = -1, current = start;
+    for (size_t step = 0; step < component.size(); ++step) {
+      ordered.push_back(current);
+      int next = -1;
+      for (int j : links[current]) { if (j != previous) { next = j; break; } }
+      previous = current; current = next;
+      if (current < 0 || current == start) { break; }
+    }
+    if (ordered.size() != component.size()) { continue; }
+    const P2 first = gates[ordered.front()].midpoint;
+    const P2 last = gates[ordered.back()].midpoint;
+    const double gap = dist(first, last);
+    if (!ends.empty()) {
+      // A missing cone can leave a small break in an otherwise complete graph.
+      // Bridge only a normal gate interval with compatible incoming/outgoing
+      // tangents; never close a partial lap across an arbitrary map gap.
+      if (gap < 1e-6 || gap > max_seam) { continue; }
+      const auto before = gates[ordered[ordered.size() - 2]].midpoint;
+      const auto after = gates[ordered[1]].midpoint;
+      const double incoming = dist(before, last), outgoing = dist(first, after);
+      if (incoming < 1e-6 || outgoing < 1e-6 ||
+          ((last.x-before.x)*(first.x-last.x)+(last.y-before.y)*(first.y-last.y)) /
+            (incoming*gap) < min_turn_cos ||
+          ((first.x-last.x)*(after.x-first.x)+(first.y-last.y)*(after.y-first.y)) /
+            (gap*outgoing) < min_turn_cos) { continue; }
+    }
+    double side_sum = 0.0;
+    for (size_t i = 0; i < ordered.size(); ++i) {
+      const auto & gate = gates[ordered[i]];
+      const auto a = gates[ordered[(i+ordered.size()-1)%ordered.size()]].midpoint;
+      const auto b = gates[ordered[(i+1)%ordered.size()]].midpoint;
+      side_sum += (b.x-a.x)*(gate.blue.y-gate.midpoint.y) -
+                  (b.y-a.y)*(gate.blue.x-gate.midpoint.x);
+    }
+    if (side_sum < 0.0) { std::reverse(ordered.begin(), ordered.end()); }
+    size_t correct_side = 0;
+    CorridorLoop out;
+    for (size_t i = 0; i < ordered.size(); ++i) {
+      const auto & gate = gates[ordered[i]];
+      const auto a = gates[ordered[(i+ordered.size()-1)%ordered.size()]].midpoint;
+      const auto b = gates[ordered[(i+1)%ordered.size()]].midpoint;
+      if ((b.x-a.x)*(gate.blue.y-gate.midpoint.y) -
+          (b.y-a.y)*(gate.blue.x-gate.midpoint.x) > 0.0) { ++correct_side; }
+      if (out.points.empty() || dist(out.points.back(), gate.midpoint) > 0.3) {
+        out.points.push_back(gate.midpoint); out.widths.push_back(gate.width);
+      }
+    }
+    if (correct_side < 0.9 * ordered.size() || out.points.size() < 12) { continue; }
+    if (dist(out.points.front(), out.points.back()) < 0.3) {
+      out.points.pop_back(); out.widths.pop_back();
+    }
+    if (out.points.size()<12) { continue; }
+    return out;
+  }
+  return std::nullopt;
+}
+
 // ---------------------------------------------------------- Catmull-Rom
 struct Sample
 {
@@ -541,8 +662,11 @@ public:
     declare_parameter<double>("raceline_step", 0.03);
     declare_parameter<double>("raceline_reg", 0.002);
     declare_parameter<double>("raceline_min_clearance_m", 0.9);
-    declare_parameter<int>("global_rebuild_cone_delta", 3);
-    declare_parameter<double>("global_rebuild_min_period_s", 2.0);
+    declare_parameter<double>("race_a_lat_max", 6.0);
+    declare_parameter<double>("race_a_accel_max", 3.0);
+    declare_parameter<double>("race_a_brake_max", 6.0);
+    declare_parameter<double>("race_max_path_error_m", 1.0);
+    declare_parameter<double>("global_max_seam_m", 9.0);
     // --- obstacle avoidance. obstacle_gate_m MUST stay below half of the
     // narrowest track width or boundary cones start looking like obstacles.
     declare_parameter<double>("obstacle_gate_m", 1.1);
@@ -627,8 +751,11 @@ public:
     race_step_ = get_parameter("raceline_step").as_double();
     race_reg_ = get_parameter("raceline_reg").as_double();
     race_min_clear_ = get_parameter("raceline_min_clearance_m").as_double();
-    rebuild_delta_ = get_parameter("global_rebuild_cone_delta").as_int();
-    rebuild_period_ = get_parameter("global_rebuild_min_period_s").as_double();
+    race_a_lat_ = get_parameter("race_a_lat_max").as_double();
+    race_a_accel_ = get_parameter("race_a_accel_max").as_double();
+    race_a_brake_ = get_parameter("race_a_brake_max").as_double();
+    race_max_error_ = get_parameter("race_max_path_error_m").as_double();
+    global_max_seam_ = get_parameter("global_max_seam_m").as_double();
     obs_gate_ = get_parameter("obstacle_gate_m").as_double();
     obs_clear_ = get_parameter("obstacle_clearance_m").as_double();
     obs_min_clear_ = get_parameter("obstacle_min_clearance_m").as_double();
@@ -886,7 +1013,10 @@ private:
     // A whole-lap solver must receive the whole persistent map, not the local
     // 25 m perception window. Only reuse it when fresh correspondences locate
     // the vehicle on the frozen landmark map.
+    const double status_age = track_status_ ?
+      t-rclcpp::Time(track_status_->header.stamp).seconds() : 1e9;
     const bool localized=track_status_ && t-status_rx_t_<0.5 &&
+      status_age>=-0.05 && status_age<0.5 &&
       track_status_->map_frozen && track_status_->localization_valid &&
       track_status_->matched_cones>=4 && track_status_->correspondence_ratio>=0.4 &&
       track_status_->localization_rms_m<=0.35;
@@ -898,8 +1028,12 @@ private:
         }
       }
     }
+    if (race_enable_ && track_status_ && track_status_->map_frozen &&
+        mode_ == TrackStatus::MODE_KNOWN) {
+      prepare_global(global_boundary);
+    }
     if (race_enable_ && localized && mode_ == TrackStatus::MODE_KNOWN &&
-        known_window(global_boundary, samples, centre, widths))
+        known_window(samples, centre, widths))
     {
       race_source = true;
     }
@@ -1347,35 +1481,34 @@ private:
   }
 
   // ------------------------------------------------------ KNOWN regime
-  bool known_window(const std::vector<ConeMapEntry> & boundary,
-                    std::vector<Sample> & race_out,
+  void prepare_global(const std::vector<ConeMapEntry> & boundary)
+  {
+    // Cache successful AND rejected immutable maps. Retrying the same failed
+    // solve at 10 Hz consumed the perception/control callback budget. Coordinates
+    // and IDs, not just cone count, detect a genuinely different frozen map.
+    bool unchanged = boundary.size() == global_input_.size();
+    for (size_t i=0; unchanged && i<boundary.size(); ++i) {
+      const auto & a=boundary[i]; const auto & b=global_input_[i];
+      unchanged=a.id==b.id && a.color==b.color && a.x==b.x && a.y==b.y;
+    }
+    if (global_attempted_ && unchanged) { return; }
+    global_input_=boundary;
+    global_attempted_=true;
+    global_=build_global(boundary);
+    if (global_) {
+      RCLCPP_INFO(get_logger(),
+                  "global racing line: %zu pts, %.1f m lap, from %zu cones (cached)",
+                  global_->race.size(), global_->total, boundary.size());
+    } else {
+      RCLCPP_WARN(get_logger(),
+                  "known-track map rejected: no complete clear corridor; cached local fallback");
+    }
+  }
+
+  bool known_window(std::vector<Sample> & race_out,
                     std::vector<Sample> & centre_out,
                     std::vector<double> & width_out)
   {
-    const double t = now().seconds();
-    const bool stale =
-      !global_ || obstacle_ids_ != global_obstacles_ ||
-      static_cast<int>(boundary.size()) - global_cones_ >= rebuild_delta_;
-    if (stale && (!global_ || global_t_ < 0.0 ||
-                  t - global_t_ >= rebuild_period_))
-    {
-      auto built = build_global(boundary);
-      global_t_ = t;
-      if (built) {
-        global_ = std::move(*built);
-        global_cones_ = static_cast<int>(boundary.size());
-        global_obstacles_ = obstacle_ids_;
-        global_failed_logged_ = false;
-        RCLCPP_INFO(get_logger(),
-                    "global racing line: %zu pts, %.1f m lap, from %zu cones",
-                    global_->race.size(), global_->total, boundary.size());
-      } else if (!global_failed_logged_) {
-        global_failed_logged_ = true;
-        RCLCPP_WARN(get_logger(),
-                    "known-track mode: could not close a global loop from the "
-                    "map — staying on the local window");
-      }
-    }
     if (!global_) {
       return false;
     }
@@ -1386,6 +1519,9 @@ private:
     int i_near = 0;
     double best = 1e18;
     for (int i = 0; i < n; ++i) {
+      const double heading_error=std::atan2(std::sin(race[i].heading-pose_->yaw),
+                                            std::cos(race[i].heading-pose_->yaw));
+      if (std::abs(heading_error)>M_PI/3.0) { continue; }
       const double d2 = std::pow(race[i].x - pose_->x, 2) +
                         std::pow(race[i].y - pose_->y, 2);
       if (d2 < best) {
@@ -1393,6 +1529,7 @@ private:
         i_near = i;
       }
     }
+    if (best>race_max_error_*race_max_error_) { return false; }
     // A few points behind the car so Block 6's nearest-point search has
     // somewhere to sit even if the car is slightly ahead of the slice.
     const int back = static_cast<int>(std::round(known_behind_ / spacing_));
@@ -1429,33 +1566,18 @@ private:
     if (boundary.size() < 12) {
       return std::nullopt;
     }
-    std::vector<P2> kept;
-    std::vector<double> kept_w;
-    if (!midpoints(boundary, kept, kept_w)) {
-      return std::nullopt;
+    std::vector<P2> points;
+    std::vector<uint8_t> colors;
+    for (const auto & c:boundary) {
+      if (!std::isfinite(c.x) || !std::isfinite(c.y)) { return std::nullopt; }
+      points.push_back({c.x,c.y}); colors.push_back(c.color);
     }
-    const auto chain = order_chain(kept, true);
-    if (chain.size() < 12) {
-      return std::nullopt;
-    }
-    // A real lap: the walk came back to where it started AND used most of the
-    // midpoints. Both matter — a shortcut across a hairpin can close a loop
-    // while skipping half the track.
-    std::vector<P2> loop;
-    std::vector<double> loop_w;
-    for (int idx : chain) {
-      loop.push_back(kept[idx]);
-      loop_w.push_back(kept_w[idx]);
-    }
-    if (dist(loop.back(), loop.front()) > edge_max_ ||
-        chain.size() < 0.75 * kept.size())
-    {
-      return std::nullopt;
-    }
+    const auto corridor=corridor_loop(points,colors,edge_min_,edge_max_,chain_min_cos_,global_max_seam_);
+    if (!corridor) { return std::nullopt; }
 
     GlobalLine g;
-    const auto ordered = smooth_chain(loop, chain_passes_, chain_weight_, true);
-    g.centre = periodic_catmull_rom(ordered, spacing_, loop_w, &g.widths);
+    const auto ordered = smooth_chain(corridor->points, chain_passes_, chain_weight_, true);
+    g.centre = periodic_catmull_rom(ordered, spacing_, corridor->widths, &g.widths);
     if (g.centre.size() < 12) {
       return std::nullopt;
     }
@@ -1482,7 +1604,7 @@ private:
     auto timed_profile=[this](const std::vector<Sample> & line) {
       std::vector<fsd_planning::SpeedPoint> points;
       for (const auto & p:line) { points.push_back({p.x,p.y,p.curvature}); }
-      return fsd_planning::lap_profile(points,v_race_,6.0,3.0,6.0);
+      return fsd_planning::lap_profile(points,v_race_,race_a_lat_,race_a_accel_,race_a_brake_);
     };
     auto best_profile=timed_profile(g.centre);
     if (!best_profile.valid || min_clearance(g.centre,cones)<race_min_clear_) { return std::nullopt; }
@@ -1672,11 +1794,12 @@ private:
 
   double ahead_, behind_, edge_min_, edge_max_, spacing_, track_w_;
   double chain_weight_, known_ahead_, known_behind_, race_margin_;
-  double race_step_, race_reg_, race_min_clear_, rebuild_period_;
+  double race_step_, race_reg_, race_min_clear_;
+  double race_a_lat_, race_a_accel_, race_a_brake_, race_max_error_, global_max_seam_;
   double obs_gate_, obs_clear_, obs_min_clear_, obs_blend_, obs_blend_t_;
   double obs_blend_max_, obs_edge_margin_, obs_lookahead_, obs_speed_;
   double v_explore_, v_race_, stationary_speed_{2.0}, path_error_timeout_{2.0};
-  int chain_passes_, race_iters_, rebuild_delta_, obs_confirm_, blocked_confirm_;
+  int chain_passes_, race_iters_, obs_confirm_, blocked_confirm_;
   bool race_enable_, obs_ignore_big_, obs_non_track_only_{true};
   std::string fail_;
   uint16_t min_obs_{1};
@@ -1700,13 +1823,12 @@ private:
   double last_valid_t_{-1.0};
   Cap cap_;
 
-  std::unordered_set<uint32_t> obstacle_ids_, global_obstacles_;
+  std::unordered_set<uint32_t> obstacle_ids_;
   std::unordered_map<uint32_t, int> obstacle_seen_;
   int blocked_frames_{0};
   std::optional<GlobalLine> global_;
-  int global_cones_{0};
-  double global_t_{-1.0};
-  bool global_failed_logged_{false};
+  std::vector<ConeMapEntry> global_input_;
+  bool global_attempted_{false};
 
   rclcpp::Subscription<fsd_msgs::msg::ConeMap>::SharedPtr map_sub_;
   rclcpp::Subscription<fsd_msgs::msg::Cone3DArray>::SharedPtr local_sub_;

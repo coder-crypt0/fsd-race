@@ -58,7 +58,8 @@ cone_mapping:
     localize_min_landmarks: 12
     min_lap_distance_m: 20.0
     start_corridor_m: 6.0
-    laps_to_known: 1                 # one mapped lap unlocks race speed
+    require_orange_lap_gate: true   # paired orange markers confirm a directed finish crossing
+    laps_to_known: 1                 # freeze after one lap; racing also requires correspondence
     freeze_after_lap: true
     triangulation_enable: true
     camera_offset_x: 1.0
@@ -66,6 +67,7 @@ cone_mapping:
     localize_max_rms_m: 0.35
     localize_while_mapping: true   # translation only; IMU remains heading reference
     localize_fix_heading: true
+    race_max_correction_m: 0.35      # pose must converge before race speed is allowed
 
 path_planning:
   ros__parameters:
@@ -86,8 +88,11 @@ path_planning:
     raceline_step: 0.03
     raceline_reg: 0.002
     raceline_min_clearance_m: 0.9
-    global_rebuild_cone_delta: 3
-    global_rebuild_min_period_s: 2.0
+    race_a_lat_max: 6.0             # match motion_control dynamics below
+    race_a_accel_max: 3.0
+    race_a_brake_max: 6.0
+    race_max_path_error_m: 1.0
+    global_max_seam_m: 9.0         # longitudinal missed-gate gap, independent of track width
     # Short-lived local geometry bridges single-camera dropouts in corners
     # without accumulating full-lap odometry drift.
     local_detection_timeout_s: 0.35
@@ -114,14 +119,14 @@ path_planning:
     # At 10 m/s, a 0.3 s reaction plus braking at 6 m/s^2 needs 11.3 m.
     # Reliable detection distance and braking capability at that speed have
     # not been validated. The supported sensor profile remains monocular.
-    v_race_mps: 6.0
+    v_race_mps: 10.0
 
 motion_control:
   ros__parameters:
     wheelbase_m: 1.55        # FSDS car
     max_steering_rad: 0.35
     v_max_mps: 12.0          # absolute ceiling; the planner caps below this
-    v_no_cap_mps: 5.0        # used only if /planning/speed_limit goes missing
+    v_no_cap_mps: 2.5        # missing speed caps must not unlock racing
     speed_limit_timeout_s: 1.0
     cap_ramp_mps2: 2.0
     a_lat_max: 6.0

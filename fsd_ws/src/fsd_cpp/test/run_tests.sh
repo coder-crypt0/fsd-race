@@ -15,6 +15,9 @@ CXXFLAGS="-std=c++17 -Wall -Wextra -O2"
 g++ $CXXFLAGS -o test_cpp_algo test_cpp_algo.cpp
 ./test_cpp_algo
 
+g++ $CXXFLAGS -o /tmp/fsd_corridor_test test_cpp_corridor.cpp
+/tmp/fsd_corridor_test "${@}"
+
 g++ $CXXFLAGS -o test_cpp_mapping test_cpp_mapping.cpp
 ./test_cpp_mapping
 

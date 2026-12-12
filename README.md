@@ -10,15 +10,17 @@ It starts autonomously from a fresh spawn without a preloaded track.
 ## Project status
 
 **Engineering demonstrator — clean laps demonstrated, repeatability not yet achieved.**
-Updated **15 October 2026**. Historical clean-lap evidence is from `79502e9`;
+Updated **12 December 2026**. Historical clean-lap evidence is from `79502e9`;
 the current persistent-map changes have separate test results below.
 This is not a race-ready or real-vehicle-certified release.
 
-The latest October trial froze 255 landmarks with 173 triangulation refinements,
+The October trial froze 255 landmarks with 173 triangulation refinements,
 but recorded one cone hit, rejected the full-map route, and later stopped on
 stale sensors. Faster clean map-reuse laps are **not yet demonstrated**. The
-latest translation-only learning and rendering configuration changes await a
-rerun. [Current results and exact evidence boundary](docs/research/results.md).
+December handoff changes add connected-gate ordering, one-time frozen-map route
+construction, pose-convergence gating and immediate local-speed fallback.
+[Map reuse implementation and tests](docs/research/persistent-mapping.md).
+[Current results and exact evidence boundary](docs/research/results.md).
 
 | Capability | Implemented / observed status |
 |---|---|
@@ -39,10 +41,18 @@ stop. These are individual trials, not a statistically established reliability
 rate. See the [validation record](docs/validation.md).
 
 The first-lap limit is **2.5 m/s in the controller's time base**. The current
-known-track ceiling is **6 m/s**, authorized only with valid correspondence
+known-track ceiling is **10 m/s (36 km/h)**, authorized only with valid correspondence
 and a closed route; it is not a claim of achieved race performance.
 An unknown track cannot be globally optimized before it is observed; the first
 lap uses online, local planning.
+
+Paired orange start/finish markers confirm a directed lap crossing. After the
+mapping lap, confirmed cone IDs and positions stay fixed. New images
+match those landmarks to correct the estimated pose. A valid whole-lap route is
+optimized once and reused with a periodic braking/acceleration profile across
+the start line. Lost correspondence, excessive pose error, wrong-way heading,
+or an invalid map removes the race-speed authorization automatically. The
+10 m/s setting is a simulator candidate, not measured clean-lap performance.
 
 ## Sensor policy: one camera, no LiDAR
 
